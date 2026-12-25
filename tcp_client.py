@@ -1,11 +1,15 @@
 #!/usr/bin/env python
 import socket
+import argparse
 from time import sleep
 from threading import Thread
 
 host, port = 'killerwhale', 7000
 
 clientsocket = []
+
+# machine chatter hidden unless --verbose
+QUIET_PREFIXES = ('<ok', '<wait', '<echo:busy', '<T:', '<X:')
 
 """
 def keepalive(clientsocket):
@@ -17,6 +21,17 @@ def keepalive(clientsocket):
     except (ConnectionResetError, BrokenPipeError):
         print("Connection lost (keepalive)")
 """
+
+def print_replies(sock, verbose):
+    """ prints what gp sends back: machine lines (`<...`) and gp messages (`#gp ...`) """
+    try:
+        for line in sock.makefile('r', encoding='utf8', errors='replace'):
+            line = line.rstrip('\n')
+            if verbose or not line.startswith(QUIET_PREFIXES):
+                print(f"\r{line}\n> ", end='', flush=True)
+    except (OSError, ValueError):
+        pass
+    print("\rreply stream closed")
 
 class MacroExecuted(Exception): pass
 
@@ -45,15 +60,24 @@ macros = {
 }
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="interactive client for gp's control port")
+    parser.add_argument("host", nargs='?', default=host)
+    parser.add_argument("port", nargs='?', default=port, type=int)
+    parser.add_argument("-v", "--verbose", action="store_true", help="also show ok, wait, busy, temperature and position lines")
+    args = parser.parse_args()
+    host, port = args.host, args.port
+
     while True:
         try:
             clientsocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            clientsocket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             clientsocket.connect((host, port))
         except ConnectionRefusedError:
             print(".",end='')
             sleep(1)
         else:
             print(f"\nconnected to {host}:{port}")
+            Thread(target=print_replies, args=(clientsocket, args.verbose), daemon=True).start()
             try:
                 #thread = Thread(target=keepalive, args=(clientsocket,))
                 #thread.start()

@@ -3,26 +3,28 @@
 from __future__ import annotations  # NOTE: what does this actually do?
 import os
 import sys
+import time
+import asyncio
 import logging
 import logging.config
 logging.config.fileConfig(fname='logging.ini', disable_existing_loggers=False)
 logger = logging.getLogger('stderrLogger')
 
-try:
-    import serial
-except ImportError:
-    raise Exception("module 'pyserial' is required")
-
 import urwid
 try:
     import bytes_as_braille as bab
-except RuntimeError as e:
-    logger.error("not using bytes_as_braille ({e})")
-from collections import deque
-from time import sleep
+except (ImportError, RuntimeError) as e:
+    logger.error(f"not using bytes_as_braille ({e})")
+    bab = None
+from collections import deque, OrderedDict
+from itertools import islice
 from proghelp import *
+from machine.marlin import is_temperature_report, parse_temperatures, parse_unknown_command, parse_position
 
 EXTRA_DEBUG = False
+
+# HARDWARE TESTS REQUIRED: the machine/pile rewrite and `--gp` of 2026-12 were only tested
+# against a simulated Marlin ; see "HARDWARE TESTS REQUIRED" in README.md.
 
 """
 TODOs:
@@ -44,439 +46,421 @@ https://reprap.org/wiki/G-code#Action_commands
 * python-format config?
 * automatic machine detection based on report UUID and machine name reported from firmware
 * automatically extract and cache G-Code command usage from https://raw.githubusercontent.com/MarlinFirmware/MarlinDocumentation/master/_gcode/ and list of commands when compiling firmware (requires Marlin patch)
-* don't hang waiting for the printer to reply something when a lot of commands are in the pile! (`force` ; must be fixed)
 * multiple gcode files on cmd line
 * parallel G-Code with z-based interpolation, partial cancel
 * display commands number (for history) ; don't consider comments and status messages as commands
 * better coloring in piles ; color command in progress (the one on "top" of WIP pile)
-* don't redraw all internal widgets?
 * mouse control with XY, XZ, YZ plane selection and position reporting (mouse or from serial device)
 * full power is 127%... not cool XD ; honor MAX_BED_POWER (must be set in config, if possible automatically when compiling firmware)
-* it turns out this entire thing is quite slow... on small segments the printer will stutter, we are no way near the 1MBPs on the serial connection.
 * also see inline TODOs
 * pause: do more than just stop to send instructions to the machine ; purge the WIP pile so we can continue sending instructions manually
+* several machines/peers at once (trackers)
 
 Weird:
 - Marlin ommits 'C:' prefix to coordinates?
 """
 
-loop, wai_pile, wip_pile, ack_pile, edit, machine_pos, messages, tbars, info_dic, machine_status, gcode_piles, watch_pipe, div, cmd_pile, all_wai, editmap = [None for _ in range(16)]
+loop, machine, edit, machine_pos, messages, tbars, info_dic, machine_status, cmd_pile, editmap = [None for _ in range(10)]
+ack_pile, wip_pile, wai_pile, gcode_piles = None, None, None, {}
+machine_name = 'machine'
+result = logging.getLogger(machine_name)
 PRINT_PAUSED = True
-MAX_COMMANDS_IN_WIP = 5#12  # TODO exclude comments from this count!
 # max lines to show in piles
 DISP_ACK_LEN = 30
 DISP_WAI_LEN = 10
+DISP_WIP_LEN = 8
+ACK_HISTORY = 10000     # acknowledged lines kept in memory (the .out file has them all)
+MAX_MESSAGES = 20
+REDRAW_INTERVAL = .1    # seconds ; the screen is redrawn at most this often, not once per line
+UI_CHANGED = [False]    # something outside the piles changed (temperatures, messages, ...)
 
 # exceptions and error messages:
-class GotTempReport(Exception): pass
 class FormatError(Exception): pass
-watch_pipe_error = (urwid.Text(('error','OSError on watch_pipe ; display refresh will suffer')), ('pack',None))
 
-import pendulum
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 #TIME_FMT = "%H:%M:%S.%s"
-TIME_LEN = len(pendulum.now().strftime(TIME_FMT))+1
+TIME_LEN = len(time.strftime(TIME_FMT))+1
+_now_cache = [None, '']
+def now_str():
+    """ timestamp string, formatted at most once per second """
+    t = int(time.time())
+    if t != _now_cache[0]:
+        _now_cache[0], _now_cache[1] = t, time.strftime(TIME_FMT, time.localtime(t))
+    return _now_cache[1]
 
 # the list of commands that the machine supports ; populated later
 valid_commands = {}
 
-class WQueue:
-    """
-        Widgeted queue
 
-        basically a list, and a viewport on that list
+def clip_text(markup):
+    # one line per row, so piles keep a fixed height and rendering stays cheap
+    return urwid.Text(markup, wrap='clip')
 
-        override `widget` and `subwidget` if your UI differs from urwid
+def linecolor(line, color):
+    if line.startswith(';'):
+        return ('comment', line)
+    parts = line.split(';', 1)
+    if len(parts) == 2:
+        return [(color, parts[0]), ('comment', ';'+parts[1])]
+    return (color, line)
+
+
+class PileView:
     """
-    def __init__(self, name, content = [], **kwargs ):
+        a title and a fixed-height ListBox ; subclasses keep the rows to show in
+        `self.rows` and mark the view dirty, the redraw timer calls `sync()`
+
+        rows are built once, when their line enters the pile, never on redraw
+    """
+    def __init__(self, name, display_size, style = 'qTitle'):
         self.name = name
-        self.content = deque(content)
-        self.display_size = kwargs.pop('display_size', 10)
-        self.paused = kwargs.pop('paused', True)
-        self.style = kwargs.pop('style', 'qTitle')
-        self.show_title = kwargs.pop('show_title', True)
-        self.max_content_len = kwargs.pop('max_content_len', -1)
-        self.color = kwargs.pop('color', 'wait')
-        self.viewport_start = kwargs.pop('viewport_start', -1 )
+        self.display_size = display_size
+        self.walker = urwid.SimpleFocusListWalker([])
+        self.listbox = urwid.ListBox(self.walker)
+        self.widget = urwid.Pile([ clip_text((style, name)), urwid.BoxAdapter(self.listbox, display_size) ])
+        self.dirty = True
 
-    def __str__(self):
-        return f"<WQueue: {self.name} ({len(self.content)} lines)>"
+    def visible_rows(self):
+        raise NotImplementedError
 
-    def subwidget(self, text, *args, **kwargs):
-        return urwid.Text( self.linecolor(text), *args, **kwargs)
-    
-    @property
-    def widget(self, preload = []):
-        if len(self.content) < self.display_size:
-            if self.show_title:
-                return urwid.Pile( [ urwid.Text( (self.style, self.name) ), *preload, *[ self.subwidget(tup) for tup in self.content ]] )
-            else:
-                return urwid.Pile( [*preload, *[ self.subwidget(tup) for tup in self.content ]] )
-        else:
-            if self.show_title:
-                if self.viewport_start == -1:
-                    return urwid.Pile( [ urwid.Text( (self.style, self.name) ), *preload, *[ self.subwidget(self.content[-self.display_size+i]) for i in range(self.display_size) ]] )
-                else:
-                    return urwid.Pile( [ urwid.Text( (self.style, self.name) ), *preload, *[ self.subwidget(self.content[self.viewport_start+i]) for i in range(self.display_size) ]] )
-            else:
-                if self.viewport_start == -1:
-                    return urwid.Pile( [ *preload, [ self.subwidget(self.content[-self.display_size+i]) for i in range(self.display_size) ]] )
-                else:
-                    return urwid.Pile( [ *preload, [ self.subwidget(self.content[self.viewport_start+i]) for i in range(self.display_size) ]] )
+    def sync(self):
+        if not self.dirty:
+            return False
+        self.walker[:] = list(self.visible_rows())
+        self.dirty = False
+        return True
 
-    def append(self, item, pos = -1):
-        if pos == -1:
-            self.content.append(item)
-        elif pos == 0:
-            # NOTE only works if self.content was declared as collections.deque() !
-            self.content.appendleft(item)
-        else:
-            self.content = [ *self.content[:pos+1],  item, *self.content[pos+1:] ]
 
-    def pop(self, pos):
-        # deque.rotate() is speedy
-        self.content.rotate(-pos)
-        #try:
-        item = self.content.popleft()
-        #except IndexError as e:
-        #    logger.info(f"queue was empty! [0]")
-        #    #raise
-        #else:
-        self.content.rotate(pos)
-        return item
+class WaitPile(PileView):
+    """ lines waiting to be sent ; shows the first `display_size` (the next ones to go) """
+    def __init__(self, name, lines = (), display_size = DISP_WAI_LEN, color = 'wait'):
+        super().__init__(name, display_size)
+        self.color = color
+        self.content = deque(lines)
+        self.rows = deque()
+        self._refill()
+
+    def _row(self, line):
+        return clip_text(linecolor(line, self.color))
+
+    def _refill(self):
+        while len(self.rows) < min(self.display_size, len(self.content)):
+            self.rows.append(self._row(self.content[len(self.rows)]))
+        self.dirty = True
 
     def __len__(self):
         return len(self.content)
 
+    def __str__(self):
+        return f"<WaitPile: {self.name} ({len(self.content)} lines)>"
+
+    def popleft(self):
+        line = self.content.popleft()
+        self.rows.popleft()
+        self._refill()
+        return line
+
+    def appendleft(self, line):
+        self.content.appendleft(line)
+        self.rows.appendleft(self._row(line))
+        if len(self.rows) > self.display_size:
+            self.rows.pop()
+        self.dirty = True
+
+    def append(self, line):
+        self.content.append(line)
+        self._refill()
+
+    def visible_rows(self):
+        return self.rows
+
+
+class WipEntry:
+    """ a line sent to the machine (or a comment waiting for the lines before it) """
+    __slots__ = ('key', 'line', 'channel', 'row', 'text')
+
+    def __init__(self, key, line, channel):
+        self.key = key
+        self.line = line
+        self.channel = channel  # None for comments
+        self.text = clip_text(linecolor(line, 'wip'))
+        self.row = urwid.Columns([ (TIME_LEN, clip_text(('timestamp', now_str()))), self.text ])
+
     @property
-    def is_saturated(self):
-        """ can we append more items to this queue (the content, NOT the displayed subset) """
-        return False if len(self) < self.max_content_len else True
-
-    def linecolor(self, line, color = None):
-        if type(line) is urwid.Text:
-            line = line.get_text()[0]
-
-        if line.startswith(b';'):
-            return ('comment',line)
-
-        line = line.split(b';', 1)
-        if len(line) == 2:
-            return [(self.color if color is None else color,line[0]),('comment',b';'+line[1])]
-        else:
-            return (self.color if color is None else color,line[0])
+    def command(self):
+        return self.line.split(';', 1)[0].strip()
 
 
-class ACKPile(WQueue):
-    def subwidget(self, *args, **kwargs):
-        if len((tup := args[0])) == 2:
-            if tup[0] is not None:
-                try:
-                    if type(tup[0]) is pendulum.DateTime:
-                        return urwid.Columns([urwid.Text(f"OOPS: {tup[0]}")])
-                    return urwid.Columns([
-                            (TIME_LEN, urwid.Text( ('timestamp', tup[0][0].strftime(TIME_FMT)) )),
-                            urwid.Text( tup[0][1] ),
-                            urwid.Text( tup[1][1] ),
-                            (TIME_LEN, urwid.Text( ('timestamp', tup[1][0].strftime(TIME_FMT)) )),
-                        ])
-                except IndexError:
-                    logger.info(f"IndexError ; full ACK message {tup[0]} --- {tup[1]}")
-                    raise
-                except TypeError:
-                    logger.info(f"TypError ; full ACK message {tup[0]} --- {tup[1]}")
-                    raise
-            else:
-                #logger.debug(f"no-ACK message {tup[0]} --- {tup[1]}")
-                return urwid.Columns([
-                        (TIME_LEN, urwid.Text( '' )),
-                        #urwid.Text( self.linecolor( tup[1][1] )),
-                        urwid.Text( tup[1][1] ),
-                        (TIME_LEN, urwid.Text( ('timestamp', tup[1][0].strftime(TIME_FMT)) )),
-                    ])
-        else:
-            #logger.info(f"short ACK message {tup[0][0]} --- {tup[0][1]}")
-            return urwid.Columns([
-                    (TIME_LEN, urwid.Text( ('timestamp', tup[0][0].strftime(TIME_FMT)) )),
-                    urwid.Text( tup[0][1] ),
-                ])
+class WipPile(PileView):
+    """ lines sent to the machine, waiting for their 'ok' ; shows the oldest """
+    def __init__(self, name, display_size = DISP_WIP_LEN):
+        super().__init__(name, display_size)
+        self.entries = OrderedDict()   # key -> WipEntry, in sending order
+        self.channels = {}             # channel -> deque of keys in sending order (acks come in that order)
+        self._comments = 0
 
-    def append(self, item, where = None):
-        now = pendulum.now()
-        if where:
-            logger.debug(f"ACK: appending {(item[0], (now), item[1])} ({where})")
-        self.content.append( (item[0], (now, item[1])) )
-        # TODO add machines names?
-        #case 'greeter':
-        #    result.critical(f"{now}: Gwiz started")  
-        try:
-            if item[1][1].startswith(b'ok'):
-                result.error(item[0][1].decode())
-            elif item[0] is None:
-                if item[1][1].startswith(b';'):
-                    # this maybe a comment we sent? don't need to over-commment
-                    result.warning(item[1][1].decode())
-                elif item[1][0] in ('status_msg',):
-                    # communication from printer ; can't be replayed as-is in gcode so we double-comment it
-                    result.info(';; '+item[1][1].decode())
-                # 'echo:Cold extrudes are disabled (min temp 170C)' 'misc_status (//)'
-                else:
-                    logger.info('??? '+str(item))
-            else:
-                logger.info('!!! '+str(item))
-        except TypeError:
-            if item[1][0] == 'error':
-                logger.error(f"{item[1][1]}:{item[0][1].decode()}")
-                result.debug(f";!! ERROR ({machine_name}): {item[1][1]}:{item[0][1].decode()}")
-            else:
-                logger.critical(f"TODO (FJ482HD7): >>>{item}<<<")
-        except Exception as e:
-            logger.critical(f"{e} (FK582H5H): {item}")
+    def __len__(self):
+        return len(self.entries)
 
+    def __str__(self):
+        return f"<WipPile: {self.name} ({len(self.entries)} lines, in flight: { {c: len(k) for c, k in self.channels.items()} })>"
 
-class WIPPile(WQueue):
-    def subwidget(self, *args, **kwargs):
-        return urwid.Columns([
-                ( TIME_LEN, urwid.Text( ('timestamp', args[0][0].strftime(TIME_FMT)) )),
-                urwid.Text( self.linecolor( args[0][1], kwargs.pop('color', self.color) )),
-            ])
+    def inflight(self, channel):
+        return len(self.channels.get(channel, ()))
 
-    #def widget(self):
-    #    return super().widget()
+    def add(self, key, line, channel):
+        self.entries[key] = WipEntry(key, line, channel)
+        self.channels.setdefault(channel, deque()).append(key)
+        self.dirty = True
 
-    def append(self, item, where = None):
-        if where:
-            logger.debug(f"WIP: appending {(pendulum.now(), item)} ({where})")
-        try:
-            if self.content[0][1].startswith(b';'):
-                ack_pile.append( (None,wip_pile.pop(0)) )
-        except IndexError:
-            pass
-        self.content.append( (pendulum.now(), item) )
+    def add_comment(self, line):
+        self._comments += 1
+        key = ('comment', self._comments)
+        self.entries[key] = WipEntry(key, line, None)
+        self.dirty = True
+
+    def take(self, key):
+        """
+            removes the entry for `key` ; returns it with the entries of the same
+            channel sent before it whose 'ok' was lost: ([lost entries], entry)
+        """
+        entry = self.entries.pop(key, None)
+        if entry is None:
+            return [], None
+        keys = self.channels[entry.channel]
+        lost = []
+        while keys and keys[0] != key:
+            lost_entry = self.entries.pop(keys.popleft(), None)
+            if lost_entry is not None:
+                lost.append(lost_entry)
+        if keys:
+            keys.popleft()
+        self.dirty = True
+        return lost, entry
+
+    def take_leading_comments(self):
+        comments = []
+        while self.entries:
+            key, entry = next(iter(self.entries.items()))
+            if entry.channel is not None:
+                break
+            comments.append(self.entries.pop(key))
+            self.dirty = True
+        return comments
+
+    def oldest_command(self):
+        for entry in self.entries.values():
+            if entry.channel is not None:
+                return entry
+        return None
+
+    def visible_rows(self):
+        return [ e.row for e in islice(self.entries.values(), self.display_size) ]
 
 
+class AckPile(PileView):
+    """ processed lines and machine messages ; shows the last `display_size` """
+    def __init__(self, name, display_size = DISP_ACK_LEN, initial = ()):
+        super().__init__(name, display_size)
+        self.rows = deque(maxlen=display_size)
+        self.history = deque(maxlen=ACK_HISTORY)
+        for markup in initial:
+            self.add_message(markup)
 
-"""
-    write to serial
-"""
-def pop_to_serial(s, pile):
-    #logger.debug('pop_to_serial()', pile)
-    try:
-        wip_pile.append( cmd := pile.pop(0), 'serial' )
-        #logger.debug('pop_to_serial()', cmd)
-        if not PRINT_PAUSED:
-            raise IndexError
-        #messages.contents = [ (urwid.Text(('',f"{cmd} {PRINT_PAUSED = }")), ('pack',None)), *messages.contents ]
-    except IndexError:
-        pass
-        #return
-        #if not PRINT_PAUSED:
-        #    try:
-        #        messages.contents = [ (urwid.Text(('',f'added print command: {cmd}')), ('pack',None)), *messages.contents ]
-        #    except UnboundLocalError:
-        #        messages.contents = [ (urwid.Text(('',f'no command left to add!')), ('pack',None)), *messages.contents ]
-        #        return
+    def __len__(self):
+        return len(self.history)
 
-    # strip comments and invalid commands
-    if not cmd.strip().startswith(b';') and not cmd.isspace() and len(cmd) > 0:
-        s.write((cmd+b'\n'))
-        if EXTRA_DEBUG: logger.debug(f">>> {cmd}")
+    def __str__(self):
+        return f"<AckPile: {self.name} ({len(self.history)} lines in history)>"
+
+    def add_entry(self, entry, reply_markup):
+        """ reuses the row the line had in the WIP pile, adding the reply and its timestamp """
+        entry.text.set_text(linecolor(entry.line, 'acked'))
+        entry.row.contents.extend([
+            (clip_text(reply_markup), entry.row.options()),
+            (clip_text(('timestamp', now_str())), entry.row.options('given', TIME_LEN)),
+        ])
+        self.rows.append(entry.row)
+        self.history.append((entry.line, reply_markup))
+        self.dirty = True
+
+    def add_message(self, markup):
+        self.rows.append(urwid.Columns([
+            (TIME_LEN, clip_text('')),
+            clip_text(markup),
+            (TIME_LEN, clip_text(('timestamp', now_str()))),
+        ]))
+        self.history.append((None, markup))
+        self.dirty = True
+
+    def visible_rows(self):
+        return self.rows
+
+    def sync(self):
+        changed = super().sync()
+        if changed and len(self.walker):
+            self.listbox.set_focus(len(self.walker) - 1)
+        return changed
+
+
+def show_message(markup):
+    messages.contents[:0] = [ (urwid.Text(markup), ('pack', None)) ]
+    del messages.contents[MAX_MESSAGES:]
+    UI_CHANGED[0] = True
 
 
 """
-    reads output from machine and takes action
+    machine events
 
-    TODO add some formatting and timestamps
+    each event updates the piles (cheap: a few rows move), then pump() sends what
+    can be sent ; the screen is redrawn by redraw_tick(), at most every REDRAW_INTERVAL
 """
-def read_from_serial(s):
-    do_update_ack = None
-    cmd_errors = deque()
+cmd_errors = deque()    # commands the machine reported as unknown, waiting for their 'ok'
 
-    # NOTE this depends on firmware and 
-    # it makes GWiz wait for a 'start' from the printer
-    MACHINE_READY=True
-    # STOP Restart with flush so we get an ersatz of a 'start' (apparently it depends on serial port type :-s) ; this is 
-    #wip_pile.append(b'STOP Restart')
-    #wip_pile.append(b'M999 S0')
-    #s.write(b'M999 S0\n')
-    # trying the same with reboot.. FAIL
-    #wip_pile.append(b'REBOOT')
-    #wip_pile.append(b'M997')
-    #s.write(b'M997\n')
-    # NOTE the above commented code is a crap workaround to the issue that CDC serial re-enumerates on reset
-    #   and also with disabled/0 NO_TIMEOUTS if connection is lost and the machine's buffer is empty by then.
-    #   kept for reference.
-
-    try:
-        while True:
-            reply = s.readline().rstrip(b'\n')
-            if EXTRA_DEBUG: logger.debug(f"<<< {reply}")
-            try:
-                if reply.startswith(b'ok'):
-                    skip = False
-                    while True:
-                        try:
-                            if (last_wip_command_with_ts := wip_pile.pop(0))[1].startswith(b';'):
-                                ack_pile.append( last_wip_command_with_ts, '0' )
-                            else:
-                                break
-                        #except TypeError:
-                        #    logger.info(f"read_from_serial(): queue was empty! [1] {reply}")
-                        #    #raise
-                        #    break
-                        except IndexError:
-                            logger.info(f"read_from_serial(): received '{reply}' but queue was empty")
-                            skip = True
-                            break
-                            
-                    if not skip:
-                        try:
-                            if last_wip_command_with_ts[1] == cmd_errors[0]:
-                                ack_pile.append( (last_wip_command_with_ts, ('error','Unknown command') ), '1')
-                                cmd_errors.popleft()
-                            else:
-                                raise IndexError
-                        except IndexError:
-                            # normal command here, nothing special
-                            # TODO it would be nice to split and color trailing comments
-                            #logger.info('whoops', last_wip_command_with_ts)
-                            ack_pile.append( (last_wip_command_with_ts, ('ack_msg',reply)), '2' )
-                            # TODO update position if last command is one of G0-G5 ?
-                    #except TypeError:
-                    #    logger.info("read_from_serial(): queue was empty! [2]")
-                    #    #raise
-                        
-
-                    if reply.startswith(b'ok T:'):
-                        reply = reply[2:]
-                        raise GotTempReport
-                    # else: TODO throttling and "skip" in cas of missed ACK message
-                    # see also https://reprap.org/wiki/GCODE_buffer_multiline_proposal
-                elif reply in [b'wait',b'echo:busy: processing']:
-                    # ignore this shit, we don't need that as a "clock" XD
-                    # see HOST_KEEPALIVE_FEATURE DEFAULT_KEEPALIVE_INTERVAL BUSY_WHILE_HEATING NO_TIMEOUTS
-                    MACHINE_READY = True
-                    #logger.error(f"{reply}")
-                    pass
-                elif reply.startswith(b'X:'):
-                    machine_pos.set_text(reply.split(b' Count ',1)[0])
-                elif reply.startswith(b' T:'):
-                    raise GotTempReport
-                elif reply.startswith(b'echo:'):
-                    if reply.startswith(b'echo:Unknown command:'):
-                        cmd_errors.append( reply.lstrip(b'echo:Unknown command:').split(b'"',2)[1] )
-                        logger.debug(f"{cmd_errors[-1] = }")
-                    else:
-                        ack_pile.append( (None, ('echo', reply)), '3' )
-                elif reply.startswith(b'//'):
-                    #add_to_ack( (pendulum.now(), (reply.decode().rstrip('\n'), 'misc_status')) )
-                    ack_pile.append( (None, ('misc_status', reply)), '4' )
-                else:
-                    # TODO works with Marlin 2.1.x, not 1.x, other firmwres untested (put in config?)
-                    if reply == b'pages_ready':
-                        MACHINE_READY = True
-                        logger.info("machine ready")
-                        messages.contents = [ (urwid.Text(('',b'Machine ready :-)')), ('pack',None)), *messages.contents ]
-                    elif reply == b'start':
-                        machine_status.set_text((b'status_OK',machine_status.get_text()[0]))
-
-                    ack_pile.append( (None, ('status_msg', reply)), '5' )
-
-            except GotTempReport:
-                #messages.set_text(reply.decode().rstrip('\n'))
-                temps = reply.split(b' ')[1:]
-                for t in range(len(temps)//3):
-                    try:
-                        label, temp = temps[2*t].split(b':')
-                        target = float(temps[2*t+1].lstrip(b'/'))
-                        pwr = int(temps[2*len(temps)//3+t].split(b':')[1])
-                        #messages.set_text(f"{label}: {temp}/{target}°C @{pwr}")
-                        tbars[label][0].set_completion(pwr)
-                        tbars[label][1].set_completion(target)
-                        tbars[label][2].set_completion(float(temp))
-                    except (ValueError, IndexError) as e:
-                        logger.info(f"{e} (GJE72JDH): {bab.to_braille(reply)}")
-
-            # downshift commands if required (send to printer)
-            if MACHINE_READY:
-                while len(wai_pile) and not wip_pile.is_saturated:
-                    pop_to_serial(s, wai_pile )
-
-                if not PRINT_PAUSED:
-                    for gco_pile in gcode_piles.keys():
-                        if EXTRA_DEBUG: logger.debug(f"flushing pile {gco_pile}")
-                        while len(gcode_piles[gco_pile]) and not wip_pile.is_saturated:
-                            #logger.info(f"will pop {gcode_piles[gco_pile].content[0]}")
-                            pop_to_serial(s, gcode_piles[gco_pile] )
-                            #logger.info(f"flushing pile {gcode_piles[gco_pile]}")
-                            #sleep(1)
-
-            try:
-                os.write( watch_pipe, b'nop\n' )
-            except TypeError:
-                pass
-            except OSError:
-                machine_status.set_text((b'status_UNK',machine_status.get_text()[0]))
-                try:
-                    if messages.contents[0] is not watch_pipe_error:
-                        messages.contents = [ watch_pipe_error, *messages.contents ]
-                except KeyError:
-                    messages.contents = [ watch_pipe_error, *messages.contents ]
-                finally:
-                    serial_comm_still_ok(b'OSError\n')
-
-    except serial.serialutil.SerialException:
-        machine_status.set_text(('status_ERR',machine_status.get_text()[0]))
-        messages.contents = [ (urwid.Text(('error',b'connection to machine was lost')), ('pack',None)), *messages.contents ]
-
-def serial_comm_still_ok(data):
-    global cmd_pile, all_wai
-    # NOTE we could do something with 'wait' and 'echo:busy: processing'...
-    try:
-        data = [ d for d in data.rstrip(b'\n').split(b'\n') if d != b'nop' ]
-    except Exception as e:
-        raise Exception( e, data)
-    if len(data):
-        for d in data:
-            if d == 'OSError':
-                try:            os.close( watch_pipe )
-                except OSError: pass
-                finally:
-                    messages.contents = [ (urwid.Text(('error','watch_pipe was lost ; display refresh issues ahead')), ('pack',None)), *messages.contents ]
-                    return False
-            else:
-                messages.contents = [ (urwid.Text(('',f'watch_pipe: {data.decode()}')), ('pack',None)), *messages.contents ]
+def acknowledge(key, reply, how = 'ack'):
+    lost, entry = wip_pile.take(key)
+    for lost_entry in lost:
+        ack_pile.add_entry(lost_entry, ('error', '(ok lost)'))
+        result.debug(f";!! ERROR ({machine_name}): ok lost:{lost_entry.line}")
+    if entry is None:
+        if EXTRA_DEBUG: logger.debug(f"ack for a command we don't know: {key} {reply}")
+        return
+    if how == 'lost':
+        ack_pile.add_entry(entry, ('error', '(ok lost)'))
+        result.debug(f";!! ERROR ({machine_name}): ok lost:{entry.line}")
+    elif how == 'forced':
+        ack_pile.add_entry(entry, ('error', '(forced)'))
+        result.debug(f";!! ERROR ({machine_name}): forced:{entry.line}")
+    elif cmd_errors and entry.command == cmd_errors[0]:
+        cmd_errors.popleft()
+        ack_pile.add_entry(entry, ('error', 'Unknown command'))
+        result.debug(f";!! ERROR ({machine_name}): Unknown command:{entry.line}")
     else:
-        # this must be forced / redefined, because the internal widgets change and we're not recycling widgets (TODO: FIX!)
-        all_wai = urwid.Columns([wai_pile.widget, *[gcode_piles[filename].widget for filename in gcode_piles.keys()]])
-        i = 0
-        while True:
-            try:
-                cmd_pile.contents = [ (w,('pack',None)) for w in [ ack_pile.widget, wip_pile.widget, all_wai, editmap ]]
-                break
-            except IndexError as e:
-                # deque index out of range
-                logger.warning(f"{e} (id:EH47SAJ3)")
-                break
-            except RuntimeError as e:
-                if i == 10:
-                    logger.info(f"{e} (message repeated 10 times) (id:KCD4JD72G)")
-                else:
-                    logger.debug(f"{e} (id:KCD4JD72F)")
-                    i = 0
-                i += 1
-                sleep(.1)
+        ack_pile.add_entry(entry, ('ack_msg', reply))
+        result.error(entry.line)    # replayable log of what the machine did
+    if reply is not None and is_temperature_report(reply):
+        update_temperatures(reply)
 
+def flush_comments():
+    for comment in wip_pile.take_leading_comments():
+        ack_pile.add_entry(comment, '')
+        result.warning(comment.line)
+
+def update_temperatures(reply):
+    try:
+        for label, (temp, target, power) in parse_temperatures(reply).items():
+            bars = tbars.get(label)
+            if bars is None:
+                continue
+            for bar, value in zip(bars, (power, target, temp)):
+                if value is not None and bar.current != value:
+                    bar.set_completion(value)
+                    UI_CHANGED[0] = True
+    except (ValueError, IndexError) as e:
+        logger.info(f"{e} (GJE72JDH): {bab.to_braille(reply.encode()) if bab else reply}")
+
+def machine_line(reply):
+    if reply in ('wait', 'echo:busy: processing'):
+        # ignore this shit, we don't need that as a "clock" XD
+        # see HOST_KEEPALIVE_FEATURE DEFAULT_KEEPALIVE_INTERVAL BUSY_WHILE_HEATING NO_TIMEOUTS
+        return
+    if reply.startswith('X:'):
+        position = parse_position(reply)
+        if machine_pos.text != position:
+            machine_pos.set_text(position)
+            UI_CHANGED[0] = True
+    elif is_temperature_report(reply):
+        update_temperatures(reply)
+    elif (unknown := parse_unknown_command(reply)) is not None:
+        cmd_errors.append(unknown)
+        if EXTRA_DEBUG: logger.debug(f"{cmd_errors[-1] = }")
+    elif reply.startswith('echo:'):
+        ack_pile.add_message(('echo', reply))
+        result.info(';; '+reply)
+    elif reply.startswith('//'):
+        ack_pile.add_message(('misc_status', reply))
+        result.info(';; '+reply)
+    else:
+        # TODO works with Marlin 2.1.x, not 1.x, other firmwres untested (put in config?)
+        if reply == 'pages_ready':
+            logger.info("machine ready")
+            show_message('Machine ready :-)')
+        elif reply == 'start':
+            machine_status.set_text(('status_OK', machine_status.text))
+            UI_CHANGED[0] = True
+        ack_pile.add_message(('status_msg', reply))
+        # communication from printer ; can't be replayed as-is in gcode so we double-comment it
+        result.info(';; '+reply)
+
+def handle_event(event):
+    kind = event[0]
+    if kind == 'ack':
+        acknowledge(event[1], event[2])
+    elif kind == 'line':
+        machine_line(event[1])
+    elif kind == 'lost':
+        for key in event[1]:
+            acknowledge(key, None, 'lost')
+    elif kind == 'status':
+        show_message(('', event[1]))
+    elif kind == 'ready':
+        machine_status.set_text(('status_OK', machine_status.text))
+        show_message(('', f"connected to {machine}"))
+    elif kind == 'disconnected':
+        machine_status.set_text(('status_ERR', machine_status.text))
+        show_message(('error', event[1]))
+    pump()
+
+
+"""
+    write to machine
+"""
+def send_line(line, urgent):
+    """ returns False when the line could not be sent (it stays where it was) """
+    cmd = line.split(';', 1)[0].strip()
+    if not cmd:
+        if line.strip():
+            wip_pile.add_comment(line)  # waits in WIP so the ACK pile keeps the file's order
         return True
+    if machine.is_control(cmd):
+        machine.control(cmd)
+        ack_pile.add_message(('echo', f"{cmd} (sent to gp)"))
+        return True
+    key = machine.submit(cmd.encode('utf-8'), urgent=urgent)
+    if key is None:
+        return False
+    wip_pile.add(key, line, machine.channel(urgent))
+    if EXTRA_DEBUG: logger.debug(f">>> {cmd}")
+    return True
+
+def pump():
+    """ moves lines from the user pile (always) and the gcode piles (unless paused) to the machine """
+    channel = machine.channel(urgent=True)
+    while len(wai_pile) and machine.can_send(channel) and wip_pile.inflight(channel) < machine.window_for(channel):
+        if not send_line(wai_pile.content[0], urgent=True):
+            break
+        wai_pile.popleft()
+
+    if not PRINT_PAUSED:
+        channel = machine.channel(urgent=False)
+        for pile in gcode_piles.values():
+            while len(pile) and machine.can_send(channel) and wip_pile.inflight(channel) < machine.window_for(channel):
+                if not send_line(pile.content[0], urgent=False):
+                    break
+                pile.popleft()
+    flush_comments()
+
+def set_paused(paused):
+    global PRINT_PAUSED
+    PRINT_PAUSED = paused
+    machine.control('pause' if paused else 'go')
+    pump()
 
 
 """This is ACK pile', 'all instructions here have been processed"""
-# add_to_ack
 commands_ack = [
-    ((pendulum.now(), (b'greeter', " Welcome to G-Code Wizard! ")),),
-    ((pendulum.now(), b"You may cast your spells now."), (pendulum.now(), b'pooof!')),
-    #('G28', 'ok'),
-    #('G0 Z300', 'ok',),
+    ('greeter', " Welcome to G-Code Wizard! "),
+    ('', "You may cast your spells now."),
 ]
 
 """
@@ -485,30 +469,26 @@ commands_ack = [
 
     commands added here will be auto-sent to printer as soon as it is ready
 
-    limitation: try not to exceed DISP_WAI_LEN or weird things may happen
-
     TODO put this in printer config
 """
 commands_wai = [
-    b'M155 S1',                 # temperatures auto-report
-    #b'G28',                     # Home all axii
-    #b'G29 H270',                # get levelling mesh
-    #b'M420 S1',                # use bed leveling mesh ; needs EEPROM to work properly :-/
+    'M155 S1',                 # temperatures auto-report
+    #'G28',                     # Home all axii
+    #'G29 H270',                # get levelling mesh
+    #'M420 S1',                # use bed leveling mesh ; needs EEPROM to work properly :-/
     # retract/recover (will be set in firmware)
     # ABS
-    #b'M207 S1.45 F2500 Z1',    # firmware retraction
-    #b'M208 S-.5 F6000',
-   
-    b'M900 T0 L0.02',     # linear advance ; incompatible with step-daemon
-    b'M900 T0 S0',
-    #b'M900 T0 S1',
+    #'M207 S1.45 F2500 Z1',    # firmware retraction
+    #'M208 S-.5 F6000',
+
+    'M900 T0 L0.02',     # linear advance ; incompatible with step-daemon
+    'M900 T0 S0',
+    #'M900 T0 S1',
 
     # motion settings
-    #b'M201 X5000 Y3500 ; set max accel values',
-    #b'M203 X200 Y180 Z40 E6; set max feedrates',
+    #'M201 X5000 Y3500 ; set max accel values',
+    #'M203 X200 Y180 Z40 E6; set max feedrates',
 ]
-if len(commands_wai) > DISP_WAI_LEN:
-    raise NotImplementedError
 
 
 
@@ -552,27 +532,13 @@ titlemap = urwid.AttrMap(title, 'streak')
 EDIT_MODE = 'normal'
 
 def commands_by_index(i):
-    raise NotImplementedError
-    try:
-        return wai_pile[-i].get_text()[0]
-    except IndexError:
-        #messages.contents = [ (urwid.Text(('','lookback mode searching wip pile')), ('pack',None)), *messages.contents ]
-        try:
-            return wip_pile[-(i-len(wai_pile))].get_text()[0]
-        except IndexError:
-            #messages.contents = [ (urwid.Text(('','lookback mode searching ack pile')), ('pack',None)), *messages.contents ]
-            try:
-                return ack_pile[-(i-len(wai_pile)-len(wip_pile))].contents[1][0].get_text()[0]
-            except IndexError:
-                #messages.contents = [ (urwid.Text(('','lookback mode returns nothing')), ('pack',None)), *messages.contents ]
-                return ''
-    
+    raise NotImplementedError("history lookback")
+
 
 class UserInput(urwid.Padding):
-    global wai_pile, loop
 
     def keypress(self, size, key):
-        global EDIT_MODE, PRINT_PAUSED
+        global EDIT_MODE
 
         #if key == 'enter':
         #    raise Exception(f"{key = }, {size = }")
@@ -606,16 +572,17 @@ class UserInput(urwid.Padding):
                 edit.set_caption('??? ')
 
             case ':':
-                EDIT_MODE = 'command'
-                edit.set_caption('### ')
-                edit.edit_text = '' # TODO why this doesn't work?
+                if edit.edit_text == '':
+                    EDIT_MODE = 'command'
+                    edit.set_caption('### ')
+                    return
             case '!':
                 if edit.edit_text == '':
                     EDIT_MODE = 'history'
                     edit.set_caption('>>> ')
             case 'ctrl p':
-                PRINT_PAUSED = not PRINT_PAUSED
-                
+                set_paused(not PRINT_PAUSED)
+
 
         if key == 'enter' and edit.edit_text != '':
             match EDIT_MODE:
@@ -626,45 +593,52 @@ class UserInput(urwid.Padding):
                         #messages.contents = [ (urwid.Text(('','entering lookback mode')), ('pack',None)), *messages.contents ]
                         # integer index of a previously typed command ; require confirmation with another 'enter'
                         return
+                    except NotImplementedError as e:
+                        show_message(('error', f"{e}: not implemented yet"))
+                        edit.edit_text = ''
                     except ValueError:
                         # normal command or comment
-                        wai_pile.append(bytes(edit.edit_text,'utf-8'), 0)
+                        wai_pile.appendleft(edit.edit_text)
                         edit.edit_text = ''
                         info_dic.contents = []
+                        pump()
                 case 'search':
                     edit.edit_text = ''
                     EDIT_MODE = 'normal'
                     pass
                 case 'history':
-                    raise NotImplementedError
-                    wai_pile.append(bytes(edit.edit_text,'utf-8'))
+                    show_message(('error', "history: not implemented yet"))
                     edit.edit_text = ''
                 case 'command':
                     match edit.edit_text:
                         case 'run':
-                            PRINT_PAUSED = False
-                            wai_pile.append(b'M75 ; Print Job Timer start', 0)  # see also PRINTJOB_TIMER_AUTOSTART
+                            wai_pile.appendleft('M75 ; Print Job Timer start')  # see also PRINTJOB_TIMER_AUTOSTART
+                            set_paused(False)
                         case 'pause':
-                            PRINT_PAUSED = True
+                            set_paused(True)
                         case 'force':
-                            wip_pile.append(b'NOP')
-                            logger.debug("appended 'NOP' to wip_pile")  # TODO this is not the correct way to do it!
+                            # the oldest command never got its 'ok': consider it done
+                            if (entry := wip_pile.oldest_command()) is not None:
+                                acknowledge(entry.key, None, 'forced')
+                                pump()
                         case 'debug':
                             logger.debug(ack_pile)
                             logger.debug(wip_pile)
                             logger.debug(wai_pile)
+                            for pile in gcode_piles.values():
+                                logger.debug(pile)
                         case 'quit':
                             logger.info("quit on user request")
-                            raise SystemExit
+                            raise urwid.ExitMainLoop()
                         case _:
-                            messages.contents = [ (urwid.Text(('error',f"uh? `{edit.edit_text}`")), ('pack',None)), *messages.contents ]
+                            show_message(('error',f"uh? `{edit.edit_text}`"))
                     edit.edit_text = ''
         else:
             match EDIT_MODE:
                 case 'normal':
                     if key == ' ':
                         try:
-                            # TODO don't show this, show a more verbose info from online/cached .md 
+                            # TODO don't show this, show a more verbose info from online/cached .md
                             info_dic.contents = [ (urwid.Text( valid_commands[edit.edit_text.split(' ')[0]] ), ('pack',None))]
                         except KeyError:
                             info_dic.contents = []
@@ -673,8 +647,6 @@ class UserInput(urwid.Padding):
                     #subcommands = []
                     for command in valid_commands:
                         search_and_highlight( (edit.edit_text+key).split(' '), f"{command}\t{valid_commands[command]}", widget_to_append, append_to_pile )
-                        #if (cmd := search_and_highlight( edit.edit_text.split(' '), f"{command}\t{valid_commands[command]}", widget_to_append, append_to_pile )) 
-                        #    subcommands.append( cmd )
                     if len(info_dic.contents) == 1:
                         #raise Exception(info_dic.contents[0][0].contents[0][0].get_text())
                         edit.edit_text = info_dic.contents[0][0].contents[0][0].get_text()[0]
@@ -693,7 +665,7 @@ class UserInput(urwid.Padding):
                         (urwid.Text('offset X Y <filename.gcode> TODO'),('pack',None)),
                         (urwid.Text('save <filename.gcode> TODO'),('pack',None)),
                         (urwid.Text("flush (abort print & clear 'wait' pile) TODO"),('pack',None)),
-                        (urwid.Text("force (push one more command into WIP queue... sometimes bad reporting! TODO)"),('pack',None)),
+                        (urwid.Text("force (consider the oldest command in the 'Processing...' pile done)"),('pack',None)),
                         (urwid.Text('connect <port> TODO'),('pack',None)),
                         (urwid.Text('buffsize <int> TODO'),('pack',None)),
                         (urwid.Text('debug'),('pack',None)),
@@ -704,6 +676,7 @@ class UserInput(urwid.Padding):
 try:
     from hello_world import dummy_compiler
 except ImportError:
+    print("Info: could not import hello_world.dummy_compiler")
     def dummy_compiler( data, ttable = None, oddLine = True ):
         return [data], [None for _ in range(len(data))]
 
@@ -730,38 +703,54 @@ def search_and_highlight( needle, stack, widget = tuple, target = print ):
         target( widget( (cmd, desc) ) )
 
 
-def main(SER, machine_name, serial_port, maxtemp, gcodes):
-    global loop, edit, ack_pile, wip_pile, wai_pile, machine_pos, messages, tbars, info_dic, watch_pipe, machine_status, gcode_piles, div, cmd_pile, all_wai, editmap
+def redraw_tick(main_loop, _data = None):
+    """ copies pile changes to their widgets and redraws, at most every REDRAW_INTERVAL """
+    changed = UI_CHANGED[0]
+    for view in (ack_pile, wip_pile, wai_pile, *gcode_piles.values()):
+        changed = view.sync() or changed
+    if changed:
+        UI_CHANGED[0] = False
+        main_loop.draw_screen()
+    main_loop.set_alarm_in(REDRAW_INTERVAL, redraw_tick)
 
-    from threading import Thread
-    t = Thread(target=read_from_serial, args=(SER,), daemon = True )
+
+async def run_machine():
+    try:
+        await machine.connect()
+    except Exception as e:
+        logger.error(f"could not connect to {machine}: {e}")
+        machine_status.set_text(('status_ERR', machine_status.text))
+        show_message(('error', f"could not connect to {machine}: {e}"))
+        return
+    async for event in machine.receive():
+        try:
+            handle_event(event)
+        except Exception:
+            logger.exception(f"while handling {event}")
+
+
+def main(the_machine, machine_name, maxtemp, gcodes):
+    global loop, machine, edit, ack_pile, wip_pile, wai_pile, machine_pos, messages, tbars, info_dic, machine_status, gcode_piles, cmd_pile, editmap
+
+    machine = the_machine
     edit = urwid.Edit(('prompt',">>> "))
 
     div = urwid.Divider('-')
-    #from time import sleep
-    #sleep(2)
 
-    ack_pile = ACKPile( 'ACK Pile', commands_ack, display_size=DISP_ACK_LEN, color='acked' )
-    wip_pile = WIPPile( 'Processing...', max_content_len=MAX_COMMANDS_IN_WIP, display_size=MAX_COMMANDS_IN_WIP, color='wip' )   # this is WIP pile, instructions have been sent to the machine but not acked yet
-    wai_pile = WQueue( 'User input pile', commands_wai, display_size=DISP_WAI_LEN, viewport_start=0 )
+    ack_pile = AckPile( 'ACK Pile', display_size=DISP_ACK_LEN, initial=commands_ack )
+    wip_pile = WipPile( 'Processing...', display_size=DISP_WIP_LEN )   # this is WIP pile, instructions have been sent to the machine but not acked yet
+    wai_pile = WaitPile( 'User input pile', commands_wai, display_size=DISP_WAI_LEN )
 
     gcode_piles = {}
-    if gcodes:
-        for gcode in gcodes:
-            logger.info(f"Loading file: {gcode}")
-            with open(gcode,'rb') as g:
-                gcode_piles[gcode] = WQueue( gcode, [line.rstrip(b'\n').replace(b'\t', b' ') for line in g.readlines() if line != b'\n'], display_size=DISP_WAI_LEN, viewport_start=0 )
-        #logger.info(gcode_piles[gcode])
-        #logger.info(gcode_piles[gcode].widget.contents)
+    for gcode in gcodes or []:
+        logger.info(f"Loading file: {gcode}")
+        with open(gcode, encoding='utf-8', errors='replace') as g:
+            gcode_piles[gcode] = WaitPile( gcode, [line.rstrip('\n').replace('\t', ' ') for line in g if line.strip()], display_size=DISP_WAI_LEN )
 
-    #logger.info('>>>', wai_pile.widget)
-    #logger.info('>>>', [gcode_piles[filename].widget for filename in gcode_piles.keys()])
-    all_wai = urwid.Columns([wai_pile.widget, *[gcode_piles[filename].widget for filename in gcode_piles.keys()]])
-    #logger.info(all_wai)
-    #all_wai = urwid.SolidFill('?')
+    all_wai = urwid.Columns([wai_pile.widget, *[pile.widget for pile in gcode_piles.values()]])
 
     editmap = urwid.AttrMap( UserInput(edit), 'prompt' )
-    cmd_pile = urwid.Pile([ ack_pile.widget, wip_pile.widget, all_wai, editmap ])
+    cmd_pile = urwid.Pile([ ack_pile.widget, wip_pile.widget, all_wai, editmap ], focus_item=3)
 
     machine_pos = urwid.Text("")
 
@@ -776,12 +765,12 @@ def main(SER, machine_name, serial_port, maxtemp, gcodes):
 
     # TODO make this more dynamic, from config settings
     tbars = {
-        b'T': [
+        'T': [
                 AbsoluteBar('', 'pb_pwr', done = maxtemp[1], prefix = 'pwr: ', suffix ='%' ), # power setting
                 AbsoluteBar('', 'pb_tgt', done = maxtemp[0], prefix = 'set: ' ), # target temperature
                 AbsoluteBar('', 'pb_temp', done = maxtemp[0], prefix = 'read: ' ), # current temperature
             ],
-        b'B': [
+        'B': [
                 AbsoluteBar('', 'pb_pwr', done = maxtemp[1], prefix = 'pwr: ', suffix ='%' ),
                 AbsoluteBar('', 'pb_tgt', done = maxtemp[0], prefix = 'set: ' ),
                 AbsoluteBar('', 'pb_temp', done = maxtemp[0], prefix = 'read: ' ),
@@ -799,7 +788,7 @@ def main(SER, machine_name, serial_port, maxtemp, gcodes):
 
     info_dic = urwid.Pile([urwid.Text(PROGHELP)])
     machine_status = urwid.Text(('status_UNK', ' '+machine_name+' '), 'center')
-    messages = urwid.Pile(deque([]))
+    messages = urwid.Pile([])
     context_pile = urwid.Pile([
             machine_status, div,
             machine_pos, div,
@@ -812,58 +801,36 @@ def main(SER, machine_name, serial_port, maxtemp, gcodes):
 
     filler = urwid.Filler(cols, "top")
     frame  = urwid.Frame(filler, header=titlemap)
-    loop   = urwid.MainLoop(frame, palette)
-    watch_pipe = loop.watch_pipe(serial_comm_still_ok)
 
-    t.start()
-    loop.run()
+    # machine I/O and the UI share one asyncio loop: no threads, no watch_pipe
+    aloop = asyncio.new_event_loop()
+    asyncio.set_event_loop(aloop)
+    loop = urwid.MainLoop(frame, palette, event_loop=urwid.AsyncioEventLoop(loop=aloop))
+    aloop.create_task(run_machine())
+    loop.set_alarm_in(REDRAW_INTERVAL, redraw_tick)
+    try:
+        loop.run()
+    finally:
+        try:
+            aloop.run_until_complete(machine.close())
+        except RuntimeError:    # loop already closed
+            pass
 
 
-if __name__ == '__main__':
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        prog=PROGNAME,
-        description=PROGDESC,
-    )
-    parser.add_argument("-c", "--config", help="machine configuration", default = None, metavar="file")
-    parser.add_argument("-g", "--gcode", help="gcode to preload", default = None, metavar="file", nargs='*')
-    parser.add_argument("-p", "--port", default = None, help="serial port override", metavar="device")
-    parser.add_argument("-b", "--baudrate", default = None, type=int, help="baud rate override", metavar="int")
-
-    parser.add_argument("--log-level", default = None, help="log level", metavar="str")
-    # TODO doesn't seem to work with config file
-    #parser.add_argument("-l", "--log", default = '/var/log/GWiz/GWiz.log', help="write log to file", metavar="file")
-    #parser.add_argument("--log-mode", default = 'a', help="open log in mode [w|a]", metavar="str")
-
-    parser.add_argument("-o", "--out", default = None, help="write machine I/O to file", metavar="file")
-    parser.add_argument("--out-level", default = 'DEBUG', help="machine output level", metavar="str")
-    #TODO parser.add_argument("--out-mode", default = 'w', help="open machine output file in mode [w|a]", metavar="str")
-
-    args = parser.parse_args()
-    
-    if args.log_level:
-        logger.setLevel(args.log_level)
-    logger.debug(f"Logging initialized: {__name__}")
-
-    if args.config is None:
-        #print('need to specify machine configuration with "--config"', file=stderr)
-        logger.critical('need to specify machine configuration with "--config"')
-        sys.exit()
-
-    #out_formatter = logging.Formatter('%(levelname)s\t%(message)s')    # keep for debugging..
-    out_formatter = logging.Formatter('%(message)s')
-    """
-        read machine config
-    """
-    with open(args.config) as machineconf:
+def read_config(path, args):
+    """ returns (machine_name, serial_port, baudrate, maxtemp) ; fills valid_commands """
+    name, port, baudrate, maxtemp = 'machine', args.port, args.baudrate, [300, 127]
+    with open(path) as machineconf:
         while True:
-            line = machineconf.readline().split('=')
+            raw = machineconf.readline()
+            if raw == '':
+                break   # EOF without '# G-Code starts here'
+            line = raw.split('=', 1)
             match line[0]:
                 case 'machine_name':
-                    machine_name = line[1].rstrip('\n')
+                    name = line[1].rstrip('\n')
                 case 'serial_port':
-                    serial_port = line[1].rstrip('\n') if args.port is None else args.port
+                    port = line[1].rstrip('\n') if args.port is None else args.port
                 case 'baudrate':
                     baudrate = int(line[1].rstrip('\n')) if args.baudrate is None else args.baudrate
                 case 'maxtemp':
@@ -875,55 +842,101 @@ if __name__ == '__main__':
                         logger.info(f"unrecognized config option: {line}")
 
         for line in machineconf.readlines():
-            if not line.startswith('#'):
-                command, desc = line.rstrip('\n').split('=')
+            if not line.startswith('#') and '=' in line:
+                command, desc = line.rstrip('\n').split('=', 1)
                 valid_commands[command] = desc
                 #logger.info("GOT COMMAND:",command,desc)
+    return name, port, baudrate, maxtemp
+
+
+if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog=PROGNAME,
+        description=PROGDESC,
+    )
+    # TODO several peers at once (trackers)
+    parser.add_argument("-c", "--config", help="machine configuration", default = None, metavar="file")
+    parser.add_argument("-g", "--gcode", help="gcode to preload", default = None, metavar="file", nargs='*')
+    parser.add_argument("-p", "--port", default = None, help="serial port override", metavar="device")
+    parser.add_argument("-b", "--baudrate", default = None, type=int, help="baud rate override", metavar="int")
+    parser.add_argument("--gp", default = None, help="drive the machine through `gp` running on this host instead of a serial port", metavar="host")
+    parser.add_argument("--gp-port", default = 7000, type=int, help="gp control port (7000)", metavar="int")
+    parser.add_argument("--gp-stream-port", default = 7001, type=int, help="gp stream port (7001)", metavar="int")
+    parser.add_argument("--gp-window", default = 2000, type=int, help="print lines sent to gp ahead of their 'ok' (2000) ; keep it below gp's --readahead", metavar="int")
+    parser.add_argument("--echo", default = None, type=float, nargs='?', const=.05, help="no machine: every command is acked after DELAY seconds (testing)", metavar="delay")
+
+    parser.add_argument("--log-level", default = None, help="log level", metavar="str")
+    # TODO doesn't seem to work with config file
+    #parser.add_argument("-l", "--log", default = '/var/log/GWiz/GWiz.log', help="write log to file", metavar="file")
+    #parser.add_argument("--log-mode", default = 'a', help="open log in mode [w|a]", metavar="str")
+
+    parser.add_argument("-o", "--out", default = None, help="write machine I/O to file", metavar="file")
+    parser.add_argument("--out-level", default = 'DEBUG', help="machine output level", metavar="str")
+    #TODO parser.add_argument("--out-mode", default = 'w', help="open machine output file in mode [w|a]", metavar="str")
+
+    args = parser.parse_args()
+    #out_formatter = logging.Formatter('%(levelname)s\t%(message)s')    # keep for debugging..
+    out_formatter = logging.Formatter('%(message)s')
+
+    if args.log_level:
+        logger.setLevel(args.log_level)
+    logger.debug(f"Logging initialized: {__name__}")
+
+    serial_port, baudrate, maxtemp = args.port, args.baudrate, [300, 127]
+    if args.config is None:
+        logger.info('no machine configuration specified with "--config"')
+    else:
+        machine_name, serial_port, baudrate, maxtemp = read_config(args.config, args)
 
     result = logging.getLogger(machine_name)    # TODO looks like this inherits from root logger because it seems to use handler_streamHandler that prints CRITICAL messages on stderr and always
     f_handler = logging.FileHandler( machine_name+'.out' if args.out is None else args.out )
     f_handler.setFormatter( out_formatter )
     result.addHandler(f_handler)
     result.setLevel(args.out_level)
-    result.info(f";{pendulum.now()}:Logging initialized for {machine_name}")
-
+    result.info(f";{time.strftime('%Y-%m-%dT%H:%M:%S%z')}:Logging initialized for {machine_name}")
 
     # Validate GCODE input
-    if args.gcode:
-        for gcode in args.gcode:
-            if gcode is not None and os.path.exists(gcode):
-                if os.path.isfile(gcode):
-                    if gcode.strip().lower().endswith(".gcode"):
-                        continue
-                    else:
-                        logger.critical(f"{gcode} does not have .gcode extension.")
-                        sys.exit()
-                else:
-                    logger.critical(f"{gcode} is not a file.")
-                    sys.exit()
-            elif gcode is not None:
-                logger.critical(f"{gcode} does not exist.")
-                sys.exit()
+    for gcode in args.gcode or []:
+        if not os.path.exists(gcode):
+            logger.critical(f"{gcode} does not exist.")
+            sys.exit(f"{gcode} does not exist.")
+        elif not os.path.isfile(gcode):
+            logger.critical(f"{gcode} is not a file.")
+            sys.exit(f"{gcode} is not a file.")
+        elif not gcode.strip().lower().endswith((".gcode", ".g")):
+            logger.critical(f"{gcode} does not have .gcode extension.")
+            sys.exit(f"{gcode} does not have .gcode extension.")
+
+    if args.echo is not None:
+        from trackers.test_trackers import EchoTracker
+        the_machine = EchoTracker(echo_delay=args.echo)
+        connection = f"echo ({args.echo}s)"
+    elif args.gp is not None:
+        from machine import TcpMachine
+        the_machine = TcpMachine(machine_name, args.gp, args.gp_port, args.gp_stream_port, window=args.gp_window, name=machine_name)
+        connection = f"gp on {args.gp}:{args.gp_port}/{args.gp_stream_port}"
+    else:
+        if serial_port is None:
+            sys.exit("no serial port: use --config, --port, --gp or --echo")
+        from machine import SerialMachine
+        the_machine = SerialMachine(machine_name, serial_port, baudrate or 115200, name=machine_name)
+        connection = f"{serial_port} @ {baudrate}"
 
     for line in BANNER.split('\n'):
         logger.info(line)
-    #try:
-    #    termwidth = os.get_terminal_size().columns-1
-    #except OSError:
     termwidth = 80
     for line in f"""{termwidth*'='}
     Machine name: {machine_name}
-    Port name: {serial_port}
-    Baud rate: {baudrate}
+    Connection: {connection}
     G-Code: {args.gcode}
 {termwidth*'='}""".split('\n'):
         logger.info(line)
 
-    SER = serial.Serial(serial_port, baudrate)
-
     main(
-        SER,
-        machine_name, serial_port,
+        the_machine,
+        machine_name,
         maxtemp,
         args.gcode,
     )
